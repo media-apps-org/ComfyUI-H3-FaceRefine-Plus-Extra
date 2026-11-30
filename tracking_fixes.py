@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from functools import wraps
 import math
+import json
 import sys
 from typing import Mapping
 
@@ -212,38 +213,120 @@ def _associate_boxes(
     ref_emb=None,
     identity_threshold: float = 0.28,
     embedding_cache: dict[int, list] | None = None,
+    candidate_confidences=None,
 ):
     """Associate one configured-detector box per frame without changing geometry source."""
     cache = embedding_cache if embedding_cache is not None else {}
     track: list[tuple[float, float, float, float] | None] = [None] * len(detections)
     history: list[tuple[int, tuple[float, float, float, float]]] = []
     crowded = _crowded_frames(detections)
-    stats = {"continuity": 0, "identity": 0, "ambiguous": 0, "rejected": 0}
+    stats = {
+        "continuity": 0, "identity": 0, "ambiguous": 0, "rejected": 0,
+        "frame_debug": [],
+    }
 
     for i, raw_boxes in enumerate(detections):
         boxes = [tuple(float(v) for v in box) for box in raw_boxes]
+        confs = (
+            candidate_confidences[i]
+            if candidate_confidences is not None and i < len(candidate_confidences)
+            else []
+        )
+        frame_info = {
+            "frame": int(i),
+            "candidate_count": int(len(boxes)),
+            "candidates": [
+                {
+                    "bbox_xyxy": [round(float(v), 3) for v in box],
+                    "confidence": (
+                        round(float(confs[j]), 5)
+                        if j < len(confs) and confs[j] is not None else None
+                    ),
+                }
+                for j, box in enumerate(boxes)
+            ],
+            "selected_bbox_xyxy": None,
+            "outcome": None,
+            "reason": None,
+        }
         if not boxes:
+            frame_info["outcome"] = "no_face_detection"
+            frame_info["reason"] = "configured_detector_returned_zero_boxes_after_confidence_filter"
+            stats["frame_debug"].append(frame_info)
             continue
 
         chosen = None
+        chosen_index = None
         if not history:
             if ref_emb is not None and app is not None and images is not None:
                 scores = _identity_scores_for_boxes(
                     module, app, images, i, boxes, ref_emb, cache
                 )
                 best_i = int(np.argmax(scores)) if scores else -1
+                frame_info["identity_scores"] = [round(float(v), 5) for v in scores]
+                frame_info["identity_threshold"] = float(identity_threshold)
                 if best_i >= 0 and scores[best_i] >= float(identity_threshold):
                     chosen = boxes[best_i]
+                    chosen_index = best_i
                     stats["identity"] += 1
             if chosen is None:
                 chosen = tuple(_select_initial_box(boxes, width, height, select))
+                chosen_index = next(
+                    (j for j, box in enumerate(boxes) if tuple(box) == tuple(chosen)),
+                    None,
+                )
                 stats["continuity"] += 1
+                frame_info["selection_method"] = "initial_box_policy"
         else:
             predicted = _predict_track_state(history, i)
-            ranked = sorted(boxes, key=lambda q: _tracking_cost(q, predicted))
+            ranked_indices = sorted(
+                range(len(boxes)), key=lambda j: _tracking_cost(boxes[j], predicted)
+            )
+            ranked = [boxes[j] for j in ranked_indices]
             best = ranked[0]
+            best_index = ranked_indices[0]
             best_cost = _tracking_cost(best, predicted)
             gate_ok = _inside_motion_gate(best, predicted)
+            pcx, pcy, ph, pw, gap = predicted
+            bcx, bcy, bh, bw = _box_state(best)
+            norm_scale = max(0.5 * (ph + bh), 8.0)
+            norm_distance = math.hypot(bcx - pcx, bcy - pcy) / norm_scale
+            size_ratio = max(bh, ph) / max(min(bh, ph), 1.0)
+            extra = min(max(gap - 1, 0), 4)
+            frame_info["prediction"] = {
+                "center_xy": [round(float(pcx), 3), round(float(pcy), 3)],
+                "face_height": round(float(ph), 3),
+                "face_width": round(float(pw), 3),
+                "gap_frames": int(gap),
+            }
+            frame_info["ranked_candidates"] = [
+                {
+                    "candidate_index": int(j),
+                    "cost": round(float(_tracking_cost(boxes[j], predicted)), 5),
+                    "center_xy": [round(float(_box_state(boxes[j])[0]), 3),
+                                  round(float(_box_state(boxes[j])[1]), 3)],
+                    "face_height": round(float(_box_state(boxes[j])[2]), 3),
+                    "normalized_center_distance": round(float(
+                        math.hypot(_box_state(boxes[j])[0] - pcx,
+                                   _box_state(boxes[j])[1] - pcy) /
+                        max(0.5 * (ph + _box_state(boxes[j])[2]), 8.0)
+                    ), 5),
+                    "size_ratio": round(float(
+                        max(_box_state(boxes[j])[2], ph) /
+                        max(min(_box_state(boxes[j])[2], ph), 1.0)
+                    ), 5),
+                    "inside_motion_gate": bool(_inside_motion_gate(boxes[j], predicted)),
+                }
+                for j in ranked_indices
+            ]
+            frame_info["best_candidate_index"] = int(best_index)
+            frame_info["best_candidate_gate"] = {
+                "normalized_center_distance": round(float(norm_distance), 5),
+                "size_ratio": round(float(size_ratio), 5),
+                "max_normalized_distance": round(float(1.25 + 0.60 * extra), 5),
+                "max_size_ratio": round(float(2.0 + 0.35 * extra), 5),
+                "passed": bool(gate_ok),
+            }
 
             ambiguous = False
             if len(ranked) > 1:
@@ -267,14 +350,24 @@ def _associate_boxes(
                 and images is not None
                 and (ambiguous or safety_identity or crowded[i])
             )
+            frame_info["ambiguous"] = bool(ambiguous)
+            frame_info["identity_required"] = bool(need_identity)
+            frame_info["identity_safety_gate"] = bool(safety_identity)
             identity_passed = False
             if need_identity:
                 scores = _identity_scores_for_boxes(
                     module, app, images, i, boxes, ref_emb, cache
                 )
                 best_i = int(np.argmax(scores)) if scores else -1
+                frame_info["identity_scores"] = [round(float(v), 5) for v in scores]
+                frame_info["identity_threshold"] = float(identity_threshold)
+                frame_info["identity_best_index"] = int(best_i)
+                frame_info["identity_best_score"] = (
+                    round(float(scores[best_i]), 5) if best_i >= 0 else None
+                )
                 if best_i >= 0 and scores[best_i] >= float(identity_threshold):
                     chosen = boxes[best_i]
+                    chosen_index = best_i
                     identity_passed = True
                     stats["identity"] += 1
 
@@ -287,14 +380,34 @@ def _associate_boxes(
                 and not (need_identity and safety_identity and not identity_passed)
             ):
                 chosen = best
+                chosen_index = best_index
                 stats["continuity"] += 1
+                frame_info["selection_method"] = (
+                    "motion_continuity_after_identity_check"
+                    if need_identity else "motion_continuity"
+                )
+                if need_identity and not identity_passed:
+                    frame_info["identity_fallback"] = "continuity_allowed_by_motion_gate"
             elif chosen is None:
                 stats["rejected"] += 1
+                frame_info["outcome"] = "rejected_detection"
+                if need_identity and not identity_passed and safety_identity:
+                    frame_info["reason"] = "identity_below_threshold_and_safety_gate_blocks_motion_fallback"
+                elif not gate_ok:
+                    frame_info["reason"] = "best_candidate_outside_motion_gate"
+                else:
+                    frame_info["reason"] = "association_rejected_by_tracking_policy"
+                stats["frame_debug"].append(frame_info)
                 continue
 
         chosen = tuple(float(v) for v in chosen)
         track[i] = chosen
         history.append((i, chosen))
+        frame_info["selected_candidate_index"] = chosen_index
+        frame_info["selected_bbox_xyxy"] = [round(float(v), 3) for v in chosen]
+        frame_info["outcome"] = "accepted"
+        frame_info["reason"] = frame_info.get("selection_method", "accepted")
+        stats["frame_debug"].append(frame_info)
 
     return track, stats
 
@@ -425,12 +538,18 @@ def _run_fixed(
     # Detect once. Identity logic consumes these boxes instead of running a second YOLO
     # pass, and every accepted frame retains the configured detector's exact geometry.
     detections = []
+    detector_confidences = []
     for i in range(B):
         _mm.throw_exception_if_processing_interrupted()
         result = model.predict(
             module._to_bgr_u8(images[i]), conf=confidence, verbose=False
         )[0]
         detections.append(result.boxes.xyxy.tolist() if len(result.boxes) else [])
+        detector_confidences.append(
+            result.boxes.conf.tolist()
+            if len(result.boxes) and getattr(result.boxes, "conf", None) is not None
+            else []
+        )
 
     geometric_track, geometric_stats = _associate_boxes(
         module,
@@ -487,9 +606,39 @@ def _run_fixed(
             ref_emb=ref_emb,
             identity_threshold=identity_threshold,
             embedding_cache=embedding_cache,
-        )
+            )
     else:
         track, track_stats = geometric_track, geometric_stats
+
+    # Attach detector confidence after association. Keep this outside the patched
+    # _associate_boxes API: tracking_performance.py wraps that function and its
+    # sparse implementation has a deliberately narrower keyword contract.
+    for frame_info in track_stats.get("frame_debug", []):
+        frame_index = int(frame_info.get("frame", -1))
+        if 0 <= frame_index < len(detector_confidences):
+            for candidate in frame_info.get("candidates", []):
+                candidate_index = next(
+                    (
+                        j for j, box in enumerate(detections[frame_index])
+                        if [round(float(v), 3) for v in box]
+                        == candidate.get("bbox_xyxy")
+                    ),
+                    None,
+                )
+                candidate["confidence"] = (
+                    round(float(detector_confidences[frame_index][candidate_index]), 5)
+                    if candidate_index is not None
+                    and candidate_index < len(detector_confidences[frame_index])
+                    else None
+                )
+            for candidate in frame_info.get("ranked_candidates", []):
+                candidate_index = candidate.get("candidate_index")
+                candidate["confidence"] = (
+                    round(float(detector_confidences[frame_index][candidate_index]), 5)
+                    if isinstance(candidate_index, int)
+                    and 0 <= candidate_index < len(detector_confidences[frame_index])
+                    else None
+                )
 
     detected_cx = np.zeros(B, dtype=np.float64)
     detected_cy = np.zeros(B, dtype=np.float64)
@@ -519,6 +668,7 @@ def _run_fixed(
     expected_cy = module._interp_gaps(detected_cy, valid)
     fallback_cx = detected_cx.copy()
     fallback_cy = detected_cy.copy()
+    fallback_debug = {}
     if fallback_detector != "none" and (~valid).any():
         try:
             body_model = module._load_detector(fallback_detector)
@@ -528,8 +678,24 @@ def _run_fixed(
                     module._to_bgr_u8(images[i]), conf=confidence, verbose=False
                 )[0]
                 if not len(result.boxes):
+                    fallback_debug[int(i)] = {
+                        "status": "fallback_detector_returned_zero_boxes",
+                        "model": str(fallback_detector),
+                        "confidence_threshold": float(confidence),
+                        "expected_face_center_xy": [
+                            round(float(expected_cx[i]), 3),
+                            round(float(expected_cy[i]), 3),
+                        ],
+                        "face_height_seed": round(float(face_h_seed[i]), 3),
+                        "candidates": [],
+                    }
                     continue
                 body_boxes = result.boxes.xyxy.tolist()
+                body_conf = (
+                    result.boxes.conf.tolist()
+                    if getattr(result.boxes, "conf", None) is not None
+                    else [None] * len(body_boxes)
+                )
                 classes = (
                     result.boxes.cls.tolist()
                     if getattr(result.boxes, "cls", None) is not None
@@ -545,6 +711,49 @@ def _run_fixed(
                     face_h=float(face_h_seed[i]),
                     head_frac=float(fallback_head_frac),
                 )
+                person_tuple = tuple(float(v) for v in person)
+                selected_person_index = next(
+                    (j for j, candidate in enumerate(body_boxes)
+                     if tuple(float(v) for v in candidate) == person_tuple),
+                    None,
+                )
+                expected_head_y = float(expected_cy[i])
+                candidates_debug = []
+                for j, candidate in enumerate(body_boxes):
+                    cx_body = 0.5 * (float(candidate[0]) + float(candidate[2]))
+                    cy_head = float(candidate[1]) + float(fallback_head_frac) * max(
+                        float(face_h_seed[i]), 8.0
+                    )
+                    distance_px = math.hypot(
+                        cx_body - float(expected_cx[i]),
+                        cy_head - expected_head_y,
+                    )
+                    candidates_debug.append({
+                        "bbox_xyxy": [round(float(v), 3) for v in candidate],
+                        "confidence": (
+                            round(float(body_conf[j]), 5)
+                            if j < len(body_conf) and body_conf[j] is not None
+                            else None
+                        ),
+                        "class_id": int(classes[j]) if j < len(classes) else None,
+                        "derived_head_xy": [round(cx_body, 3), round(cy_head, 3)],
+                        "distance_to_expected_head_px": round(distance_px, 3),
+                        "selected": tuple(float(v) for v in candidate) == person_tuple,
+                    })
+                fallback_debug[int(i)] = {
+                    "status": "body_fallback_selected",
+                    "model": str(fallback_detector),
+                    "confidence_threshold": float(confidence),
+                    "expected_face_center_xy": [
+                        round(float(expected_cx[i]), 3),
+                        round(float(expected_cy[i]), 3),
+                    ],
+                    "face_height_seed": round(float(face_h_seed[i]), 3),
+                    "fallback_head_frac": float(fallback_head_frac),
+                    "selected_candidate_index": selected_person_index,
+                    "selected_person_bbox_xyxy": [round(float(v), 3) for v in person],
+                    "candidates": candidates_debug,
+                }
                 fallback_cx[i] = 0.5 * (float(person[0]) + float(person[2]))
                 fallback_cy[i] = float(person[1]) + float(fallback_head_frac) * max(
                     float(face_h_seed[i]), 8.0
@@ -552,6 +761,18 @@ def _run_fixed(
                 via_body[i] = True
         except Exception as exc:
             print(f"[H3FaceRefine] body fallback '{fallback_detector}' failed: {exc}")
+            for i in np.nonzero(~valid)[0]:
+                fallback_debug.setdefault(int(i), {
+                    "status": "fallback_detector_exception",
+                    "model": str(fallback_detector),
+                    "error": repr(exc),
+                })
+    else:
+        for i in np.nonzero(~valid)[0]:
+            fallback_debug[int(i)] = {
+                "status": "fallback_disabled",
+                "model": str(fallback_detector),
+            }
 
     known = valid | via_body
     raw_cx = module._interp_gaps(fallback_cx, known)
@@ -644,6 +865,63 @@ def _run_fixed(
             preview[i, yy0:yy1, xx0:xx1, 0] = red
             preview[i, yy0:yy1, xx0:xx1, 1] = green
             preview[i, yy0:yy1, xx0:xx1, 2] = 0.0
+
+    # Frame-level diagnostics. These records explain detector misses, association
+    # rejections, fallback selection, and whether fallback caused crop geometry jumps.
+    frame_records = {
+        int(item.get("frame", -1)): item
+        for item in track_stats.get("frame_debug", [])
+    }
+    for i in range(B):
+        crop_box = boxes[i]
+        previous_box = boxes[i - 1] if i > 0 else None
+        crop_delta = None
+        if previous_box is not None:
+            crop_delta = {
+                "x_px": round(float(crop_box[0] - previous_box[0]), 3),
+                "y_px": round(float(crop_box[1] - previous_box[1]), 3),
+                "width_px": round(float(crop_box[2] - previous_box[2]), 3),
+                "height_px": round(float(crop_box[3] - previous_box[3]), 3),
+                "center_displacement_px": round(float(math.hypot(
+                    (crop_box[0] + crop_box[2] * 0.5)
+                    - (previous_box[0] + previous_box[2] * 0.5),
+                    (crop_box[1] + crop_box[3] * 0.5)
+                    - (previous_box[1] + previous_box[3] * 0.5),
+                )), 3),
+            }
+        frame_payload = {
+            "frame": int(i),
+            "face_detected_accepted": bool(valid[i]),
+            "body_fallback_used": bool(via_body[i]),
+            "interpolated_or_unresolved": bool(not known[i]),
+            "association": frame_records.get(int(i), {
+                "frame": int(i),
+                "outcome": "no_association_record",
+            }),
+            "fallback": fallback_debug.get(int(i)),
+            "geometry": {
+                "accepted_face_center_xy": (
+                    [round(float(detected_cx[i]), 3), round(float(detected_cy[i]), 3)]
+                    if valid[i] else None
+                ),
+                "fallback_or_interpolated_center_xy": [
+                    round(float(raw_cx[i]), 3), round(float(raw_cy[i]), 3)
+                ],
+                "final_crop_xywh": [round(float(v), 3) for v in crop_box],
+                "crop_delta_from_previous_frame": crop_delta,
+                "mask_face_rect_source_xywh": [
+                    round(float(face_cx[i] - 0.5 * mask_face_w[i]), 3),
+                    round(float(face_cy[i] - 0.5 * mask_face_h[i]), 3),
+                    round(float(mask_face_w[i]), 3),
+                    round(float(mask_face_h[i]), 3),
+                ],
+            },
+        }
+        print(
+            "[H3FaceRefine][TRACK-FRAME-DIAG] "
+            + json.dumps(frame_payload, separators=(",", ":"), ensure_ascii=False),
+            flush=True,
+        )
 
     weights = module._smooth(
         valid.astype(np.float64), max(9, smooth_window // 2), "gaussian"

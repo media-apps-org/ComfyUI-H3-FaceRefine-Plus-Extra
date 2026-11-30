@@ -97,6 +97,105 @@ def _remove_residual_bias(delta: torch.Tensor, mask: torch.Tensor, amount: float
     return delta - mean * amount
 
 
+def _debug_mask_stats(mask: torch.Tensor, threshold: float = 0.05):
+    """Return thresholded mask bbox, centroid and active-pixel fraction."""
+    values = mask.detach().float().cpu()
+    active = values > threshold
+    ys, xs = torch.where(active)
+    if xs.numel() == 0:
+        return {"bbox": None, "center": None, "fraction": 0.0,
+                "max": float(values.max().item()) if values.numel() else 0.0}
+    return {
+        "bbox": (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
+        "center": (round(float(xs.float().mean()), 2),
+                   round(float(ys.float().mean()), 2)),
+        "fraction": round(float(active.float().mean()), 6),
+        "max": round(float(values.max().item()), 4),
+    }
+
+
+def _make_stitch_debug_frame(
+    base_frame: torch.Tensor,
+    applied_mask: torch.Tensor,
+    crop_box,
+    face_rect_canvas,
+    canvas_size,
+    frame_index: int,
+) -> torch.Tensor:
+    """Render source-space crop/face geometry and the effective stitch mask.
+
+    Inputs are a ComfyUI IMAGE frame [H,W,C] and the actual post-warp mask
+    [H,W]. The function is intentionally CPU/PIL-only and is called only when
+    the optional diagnostic output is enabled.
+    """
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    frame = (base_frame[..., :3].detach().float().clamp(0, 1).cpu().numpy() * 255.0)
+    frame = np.clip(frame, 0, 255).astype(np.uint8)
+    height, width = frame.shape[:2]
+    image = Image.fromarray(frame, mode="RGB")
+    draw = ImageDraw.Draw(image, "RGBA")
+
+    # Tint pixels according to the exact mask applied to the residual at stitch.
+    mask = applied_mask.detach().float().clamp(0, 1).cpu().numpy()
+    if mask.shape != (height, width):
+        mask = np.asarray(
+            Image.fromarray(np.clip(mask * 255, 0, 255).astype(np.uint8)).resize(
+                (width, height), Image.Resampling.BILINEAR
+            ),
+            dtype=np.float32,
+        ) / 255.0
+    overlay = np.zeros((height, width, 4), dtype=np.uint8)
+    overlay[..., 0] = 255  # magenta
+    overlay[..., 2] = 255
+    overlay[..., 3] = np.clip(mask * 105.0, 0, 105).astype(np.uint8)
+    image = Image.alpha_composite(image.convert("RGBA"), Image.fromarray(overlay, "RGBA"))
+    draw = ImageDraw.Draw(image, "RGBA")
+
+    x, y, box_w, box_h = (float(v) for v in crop_box)
+    crop_rect = (x, y, x + box_w, y + box_h)
+    draw.rectangle(crop_rect, outline=(255, 220, 0, 255), width=2)  # yellow crop
+
+    crop_cx, crop_cy = x + box_w / 2.0, y + box_h / 2.0
+    _draw_cross(draw, crop_cx, crop_cy, color=(255, 145, 0, 255), radius=9, width=3)
+
+    face_source = None
+    if face_rect_canvas is not None and len(face_rect_canvas) == 4:
+        fx, fy, fw, fh = (float(v) for v in face_rect_canvas)
+        canvas_w, canvas_h = (float(v) for v in canvas_size)
+        if canvas_w > 0 and canvas_h > 0:
+            # Convert canvas-relative face-box coordinates into source-frame coordinates.
+            face_x0 = x + fx * box_w / canvas_w
+            face_y0 = y + fy * box_h / canvas_h
+            face_x1 = x + (fx + fw) * box_w / canvas_w
+            face_y1 = y + (fy + fh) * box_h / canvas_h
+            draw.rectangle((face_x0, face_y0, face_x1, face_y1),
+                           outline=(40, 255, 90, 255), width=3)  # green face box
+            face_cx, face_cy = (face_x0 + face_x1) / 2.0, (face_y0 + face_y1) / 2.0
+            _draw_cross(draw, face_cx, face_cy, color=(40, 255, 90, 255), radius=10, width=3)
+            dx, dy = face_cx - crop_cx, face_cy - crop_cy
+            label = f"f{frame_index}  face-center offset: dx={dx:+.1f}px dy={dy:+.1f}px"
+        else:
+            label = f"frame {frame_index}  face geometry unavailable"
+    else:
+        label = f"frame {frame_index}  face geometry unavailable"
+
+    # Readable background for the diagnostic text.
+    draw.rectangle((6, 6, min(width - 6, 510), 30), fill=(0, 0, 0, 185))
+    draw.text((12, 11), label, fill=(255, 255, 255, 255))
+
+    result = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    return torch.from_numpy(result).to(device=base_frame.device, dtype=base_frame.dtype)
+
+
+def _draw_cross(draw, cx, cy, *, color, radius=8, width=2):
+    """Draw a centre marker using rounded source-space coordinates."""
+    cx, cy = int(round(float(cx))), int(round(float(cy)))
+    draw.line((cx - radius, cy, cx + radius, cy), fill=color, width=width)
+    draw.line((cx, cy - radius, cx, cy + radius), fill=color, width=width)
+
+
 def _guidance_transform(value):
     """Soft-normalize the same singleton-list contract as Continuum's INPUT_IS_LIST node."""
 
@@ -186,6 +285,20 @@ def build_continuum_canvas_guidance(base_class):
 
 def build_residual_stitch(base_class):
     class H3FaceStitchResidual(base_class):
+        @classmethod
+        def INPUT_TYPES(cls):
+            schema = super().INPUT_TYPES()
+            schema.setdefault("optional", {})["debug_overlay"] = (
+                "BOOLEAN",
+                {
+                    "default": False,
+                    "tooltip": "Emit a second IMAGE output with source crop (yellow), "
+                               "face box/center (green), crop center (orange), and the "
+                               "effective stitched mask (magenta). Enable only for diagnostics."
+                },
+            )
+            return schema
+
         def run(
             self,
             base_images,
@@ -199,6 +312,7 @@ def build_residual_stitch(base_class):
             undetected_frames="fade_out",
             masks=None,
             feather_scales_with_crop=False,
+            debug_overlay=False,
         ):
             boxes = transform.get("boxes")
             frames = int(base_images.shape[0])
@@ -234,6 +348,7 @@ def build_residual_stitch(base_class):
 
             dtype = base_images.dtype
             output = base_images[..., :3].clone()
+            debug_output = base_images[..., :3].clone() if debug_overlay else None
             per_frame_mb = (height * width * 3 * 4) / 2**20
             chunk = max(1, min(32, int(768 / max(per_frame_mb, 1e-6))))
 
@@ -323,8 +438,58 @@ def build_residual_stitch(base_class):
                 composed = (base + delta * mask * opacity).clamp(0, 1)
                 output[start:stop] = composed.movedim(1, -1).to(output.device, dtype)
 
-            return (output,)
+                if debug_overlay:
+                    effective_mask = (mask * opacity).clamp(0, 1)
+                    face_rects_batch = face_rects if isinstance(face_rects, (list, tuple)) else []
+                    debug_frames = []
+                    for row, frame_idx in enumerate(range(start, stop)):
+                        face_rect = (
+                            face_rects_batch[frame_idx]
+                            if frame_idx < len(face_rects_batch)
+                            else None
+                        )
+                        # Targeted console telemetry for the observed transition.
+                        # Frame window 165-185 corresponds to ~6.88-7.71 s at 24 FPS.
+                        if 165 <= frame_idx <= 185:
+                            raw_crop = tuple(round(float(v), 3) for v in boxes[frame_idx])
+                            raw_face = (
+                                tuple(round(float(v), 3) for v in face_rect)
+                                if face_rect is not None and len(face_rect) == 4
+                                else repr(face_rect)
+                            )
+                            canvas_mask_stats = _debug_mask_stats(mask_canvas[row, 0])
+                            source_mask_stats = _debug_mask_stats(effective_mask[row, 0])
+                            detected_value = (
+                                detected[frame_idx] if frame_idx < len(detected) else None
+                            )
+                            print(
+                                "[H3FaceRefine][STITCH-DIAG] "
+                                f"frame={frame_idx} t={frame_idx / 24.0:.3f}s "
+                                f"detected={detected_value!r} crop_xywh={raw_crop} "
+                                f"face_rect_canvas_xywh={raw_face} "
+                                f"canvas_mask={canvas_mask_stats} "
+                                f"warped_effective_mask={source_mask_stats}",
+                                flush=True,
+                            )
 
+                        debug_frames.append(
+                            _make_stitch_debug_frame(
+                                base_images[frame_idx, ..., :3],
+                                effective_mask[row, 0],
+                                boxes[frame_idx],
+                                face_rect,
+                                (cw, ch),
+                                frame_idx,
+                            )
+                        )
+                    debug_output[start:stop] = torch.stack(debug_frames, dim=0).to(
+                        debug_output.device, dtype
+                    )
+
+            return (output, debug_output if debug_overlay else output)
+
+    H3FaceStitchResidual.RETURN_TYPES = ("IMAGE", "IMAGE")
+    H3FaceStitchResidual.RETURN_NAMES = ("images", "stitch_debug")
     H3FaceStitchResidual.__name__ = base_class.__name__
     H3FaceStitchResidual.__qualname__ = base_class.__qualname__
     return H3FaceStitchResidual
