@@ -216,3 +216,111 @@ def test_face_size_gate_widgets_are_optional_for_workflow_compatibility():
     assert inputs["optional"]["face_size_gate"][1]["default"] == "disabled"
     assert inputs["optional"]["full_stitch_below_px"][1]["default"] == 60.0
     assert inputs["optional"]["skip_stitch_above_px"][1]["default"] == 80.0
+
+
+# The Continuum runtime replaces the standalone stitch node with this residual-only
+# implementation. Exercise the registered implementation as well as the base node.
+RESIDUAL_SPEC = importlib.util.spec_from_file_location(
+    "h3_face_refine_quality_fixes_v2_gate_test", ROOT / "quality_fixes_v2.py"
+)
+assert RESIDUAL_SPEC is not None and RESIDUAL_SPEC.loader is not None
+RESIDUAL_MODULE = importlib.util.module_from_spec(RESIDUAL_SPEC)
+sys.modules[RESIDUAL_SPEC.name] = RESIDUAL_MODULE
+RESIDUAL_SPEC.loader.exec_module(RESIDUAL_MODULE)
+RESIDUAL_STITCH = RESIDUAL_MODULE.build_residual_stitch(MODULE.H3FaceStitch)
+
+
+def _run_residual(mode="skip_large_faces", lower=3.0, upper=5.0):
+    base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": mode,
+        "full_stitch_below_px": lower,
+        "skip_stitch_above_px": upper,
+    }
+    result = RESIDUAL_STITCH().run(
+        base_images=base,
+        refined_crops=refined,
+        transform=transform,
+        paste_region="full_crop",
+        mask_dilation=0,
+        feather=0,
+        colour_match=0.0,
+        blend=1.0,
+        undetected_frames="fade_out",
+        feather_scales_with_crop=True,
+    )
+    return base, result[0]
+
+
+def test_continuum_residual_skip_large_faces_preserves_original_pixels():
+    base, output = _run_residual("skip_large_faces", lower=3.0, upper=5.0)
+    assert torch.allclose(output[0], torch.ones_like(output[0]))
+    assert torch.allclose(output[1], torch.full_like(output[1], 0.5))
+    assert torch.equal(output[2], base[2])
+
+
+def test_continuum_residual_fade_gate_multiplies_existing_detection_weights():
+    base, output = _run_residual("fade_large_faces", lower=2.0, upper=6.0)
+    assert torch.allclose(output[0], torch.ones_like(output[0]))
+    assert torch.allclose(output[1], torch.full_like(output[1], 0.25))
+    assert torch.equal(output[2], base[2])
+
+
+def test_continuum_residual_skips_warp_for_zero_weight_frames(monkeypatch):
+    base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": "skip_large_faces",
+        "skip_stitch_above_px": 5.0,
+    }
+    visited = []
+    original = RESIDUAL_MODULE._crop_grid
+
+    def record_crop_grid(boxes, start, stop, **kwargs):
+        visited.append((start, stop))
+        return original(boxes, start, stop, **kwargs)
+
+    monkeypatch.setattr(RESIDUAL_MODULE, "_crop_grid", record_crop_grid)
+    RESIDUAL_STITCH().run(
+        base_images=base,
+        refined_crops=refined,
+        transform=transform,
+        paste_region="full_crop",
+        mask_dilation=0,
+        feather=0,
+        colour_match=0.0,
+        blend=1.0,
+        undetected_frames="fade_out",
+        feather_scales_with_crop=True,
+    )
+    assert visited == [(0, 2)]
+
+
+def test_continuum_residual_logs_applied_and_skipped_frame_ranges(capsys):
+    _run_residual("skip_large_faces", lower=3.0, upper=5.0)
+    output = capsys.readouterr().out
+    assert "residual stitch complete: 2/3 frames" in output
+    assert "residual stitch applied: frames 1-2" in output
+    assert "1:2.0px" in output
+    assert "2:4.0px" in output
+    assert "residual stitch skipped (zero composite weight): frames 3-3" in output
+    assert "3:6.0px" in output
+
+
+def test_continuum_residual_gate_rejects_invalid_thresholds():
+    base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": "fade_large_faces",
+        "full_stitch_below_px": 5.0,
+        "skip_stitch_above_px": 5.0,
+    }
+    with pytest.raises(ValueError, match="0 < full_stitch_below_px"):
+        RESIDUAL_STITCH().run(
+            base_images=base,
+            refined_crops=refined,
+            transform=transform,
+            paste_region="full_crop",
+            mask_dilation=0,
+            feather=0,
+            colour_match=0.0,
+            blend=1.0,
+        )
