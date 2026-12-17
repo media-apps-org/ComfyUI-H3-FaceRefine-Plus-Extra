@@ -56,6 +56,11 @@ def _inputs():
 
 def _run(mode, lower=3.0, upper=5.0):
     base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": mode,
+        "full_stitch_below_px": lower,
+        "skip_stitch_above_px": upper,
+    }
     return MODULE.H3FaceStitch().run(
         base_images=base,
         refined_crops=refined,
@@ -67,9 +72,6 @@ def _run(mode, lower=3.0, upper=5.0):
         blend=1.0,
         undetected_frames="fade_out",
         feather_scales_with_crop=True,
-        face_size_gate=mode,
-        full_stitch_below_px=lower,
-        skip_stitch_above_px=upper,
     )[0]
 
 
@@ -114,11 +116,14 @@ def test_gate_uses_explicit_face_height_when_crop_box_is_frame_clamped():
     # face height is 6px. Explicit face measurement must take precedence.
     transform["boxes"][2] = (0.0, 0.0, 16.0, 8.0)
     transform["face_height_px"][2] = 6.0
+    transform["stitch_policy"] = {
+        "face_size_gate": "skip_large_faces",
+        "skip_stitch_above_px": 5.0,
+    }
     output, = MODULE.H3FaceStitch().run(
         base_images=base, refined_crops=refined, transform=transform,
         paste_region="full_crop", mask_dilation=0, feather=0,
         colour_match=0.0, blend=1.0, feather_scales_with_crop=True,
-        face_size_gate="skip_large_faces", skip_stitch_above_px=5.0,
     )
     assert torch.count_nonzero(output[2]) == 0
 
@@ -126,11 +131,14 @@ def test_gate_uses_explicit_face_height_when_crop_box_is_frame_clamped():
 def test_legacy_transform_falls_back_to_crop_factor_for_face_height():
     base, refined, transform = _inputs()
     transform.pop("face_height_px")
+    transform["stitch_policy"] = {
+        "face_size_gate": "skip_large_faces",
+        "skip_stitch_above_px": 3.0,
+    }
     output, = MODULE.H3FaceStitch().run(
         base_images=base, refined_crops=refined, transform=transform,
         paste_region="full_crop", mask_dilation=0, feather=0,
         colour_match=0.0, blend=1.0, feather_scales_with_crop=True,
-        face_size_gate="skip_large_faces", skip_stitch_above_px=3.0,
     )
     # Legacy estimated heights are 4px, so all frames are skipped.
     assert torch.count_nonzero(output) == 0
@@ -154,12 +162,16 @@ def test_size_gate_rejects_invalid_thresholds(lower, upper):
 def test_size_gate_rejects_misaligned_face_height_timeline():
     base, refined, transform = _inputs()
     transform["face_height_px"] = [4.0]
+    transform["stitch_policy"] = {
+        "face_size_gate": "fade_large_faces",
+        "full_stitch_below_px": 3.0,
+        "skip_stitch_above_px": 5.0,
+    }
     with pytest.raises(ValueError, match="shorter than the crop-box timeline"):
         MODULE.H3FaceStitch().run(
             base_images=base, refined_crops=refined, transform=transform,
             paste_region="full_crop", mask_dilation=0, feather=0,
-            colour_match=0.0, blend=1.0, face_size_gate="fade_large_faces",
-            full_stitch_below_px=3.0, skip_stitch_above_px=5.0,
+            colour_match=0.0, blend=1.0,
         )
 
 
