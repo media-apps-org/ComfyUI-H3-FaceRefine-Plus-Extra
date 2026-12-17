@@ -468,11 +468,16 @@ selected face mask.
 | `feather` | `6` | Gaussian blur radius on the paste mask, in **source pixels**. Use ~24 with a rect mask, 4-8 with SAM. |
 | `colour_match` | `1.0` | Standalone: patch colour match. Continuum residual path: removes only per-channel residual DC bias rather than remapping an absolute patch. |
 | `blend` | `1.0` | Global opacity of the refinement correction. |
+| `face_size_gate` *(opt)* | `disabled` | Optional gate based on detected face height in original-frame pixels. `skip_large_faces` stops stitching at/above the upper threshold; `fade_large_faces` smoothly fades stitching between the lower and upper thresholds. |
+| `full_stitch_below_px` *(opt)* | `60` | Lower face-height threshold in source pixels. Used by `fade_large_faces`; faces at/below it retain full stitch weight. |
+| `skip_stitch_above_px` *(opt)* | `80` | Upper face-height threshold in source pixels. Faces at/above it receive zero stitch weight. Must be greater than `full_stitch_below_px`. |
 | `undetected_frames` | `fade_out` | Controls compositing where no face was found. On the Continuum path those frames are already protected from sampler-2 denoise; fade-in after reacquisition is causal and valid frames are never pre-faded before a loss. |
 | `feather_scales_with_crop` *(opt)* | `False` | Legacy canvas-relative feather behavior. Leave off. |
 | `masks` *(opt)* | - | Per-frame masks from **H3 Face Mask (SAM)**. Overrides `paste_region`. |
 
 **Outputs:** `images`, the finished frames. Send to your video save/finalizer node.
+
+**Large-face protection:** Enable `face_size_gate` when close-ups should retain their original pixels. A practical first experiment is `fade_large_faces` with 60px / 80px thresholds; these are starting values, not universal cutoffs. The gate uses the tracker's smoothed `face_height_px` measurement in source-frame pixels (not the H3 crop/canvas size), and multiplies it with the existing detection/fade weight. The default `disabled` setting preserves legacy behavior. Older transform payloads without `face_height_px` fall back to estimating face height from the crop box and `crop_factor`. This setting applies to both standalone stitch-back and the Continuum residual-only path. In Continuum, zero-weight frames are excluded from residual warping and compositing, preserving the untouched source pixels.
 
 > **Only the face region composites.** The wide crop exists to give the sampler *context*. It is
 > not what gets pasted. Pasting the whole crop covers roughly 88% of the canvas versus 16% for the

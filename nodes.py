@@ -674,6 +674,9 @@ class H3FaceTrackCrop:
                 for i, b in enumerate(boxes)
             ],
             "crop_factor": float(crop_factor),
+            # Smoothed detected face height in original-frame pixels. Keep this separate
+            # from the crop box: the latter may be clamped at frame edges.
+            "face_height_px": [float(v) for v in sz],
         }
 
         # A magnification below 1.0 means the crop is DOWNSCALED into the canvas, i.e. we
@@ -791,6 +794,15 @@ class H3FaceStitch:
             "optional": {
                 # OPTIONAL, not required - adding a required input breaks every existing
                 # workflow and API caller with "Required input is missing".
+                "face_size_gate": (["disabled", "skip_large_faces", "fade_large_faces"],
+                    {"default": "disabled",
+                     "tooltip": "Optional source-face-height gate. disabled preserves legacy behaviour. "
+                                "skip_large_faces preserves original pixels at/above the upper threshold. "
+                                "fade_large_faces smoothly reduces stitching between lower and upper thresholds."}),
+                "full_stitch_below_px": ("FLOAT", {"default": 60.0, "min": 1.0, "max": 2000.0, "step": 1.0,
+                    "tooltip": "Source-frame face HEIGHT at or below which fade_large_faces uses full stitching weight."}),
+                "skip_stitch_above_px": ("FLOAT", {"default": 80.0, "min": 1.0, "max": 4000.0, "step": 1.0,
+                    "tooltip": "Source-frame face HEIGHT at or above which stitching is completely disabled."}),
                 "feather_scales_with_crop": ("BOOLEAN", {"default": False,
                     "tooltip": "Old behaviour: treat feather as CANVAS pixels, so the blend "
                                "narrows as the crop shrinks. Leave off."}),
@@ -808,11 +820,19 @@ class H3FaceStitch:
     RETURN_NAMES = ("images",)
     FUNCTION = "run"
     CATEGORY = "MiniMax H3/Face Refine"
-    DESCRIPTION = "Composite H3-refined face crops back into the source frames."
+    DESCRIPTION = (
+        "Composite H3-refined face crops back into source frames, optionally gated by face size."
+    )
 
     def run(self, base_images, refined_crops, transform, paste_region, mask_dilation, feather,
             colour_match, blend, undetected_frames="fade_out", masks=None,
             feather_scales_with_crop=False):
+        # Stitch policy is carried in transform metadata so wrappers around alternate
+        # stitch implementations never receive implementation-specific keyword args.
+        stitch_policy = transform.get("stitch_policy", {})
+        face_size_gate = stitch_policy.get("face_size_gate", "disabled")
+        full_stitch_below_px = stitch_policy.get("full_stitch_below_px", 60.0)
+        skip_stitch_above_px = stitch_policy.get("skip_stitch_above_px", 80.0)
         boxes = transform["boxes"]
         if undetected_frames == "composite_anyway":
             weights = None
@@ -820,6 +840,64 @@ class H3FaceStitch:
             weights = [1.0 if d else 0.0 for d in transform.get("detected", [])] or None
         else:
             weights = transform.get("weights")
+
+        # Optional source-face-height gate. Tracker boxes are crop boxes whose height
+        # equals detected face height * crop_factor. This measures the face in original
+        # frame pixels, independently of the H3 canvas resolution.
+        if face_size_gate not in {"disabled", "skip_large_faces", "fade_large_faces"}:
+            raise ValueError(f"Unsupported face_size_gate: {face_size_gate!r}")
+        if face_size_gate != "disabled":
+            lower = float(full_stitch_below_px)
+            upper = float(skip_stitch_above_px)
+            if (not np.isfinite(lower) or not np.isfinite(upper)
+                    or lower <= 0.0 or upper <= lower):
+                raise ValueError(
+                    "Face size gate requires finite thresholds with "
+                    "0 < full_stitch_below_px < skip_stitch_above_px."
+                )
+            tracked_face_heights = transform.get("face_height_px")
+            if tracked_face_heights is not None:
+                if len(tracked_face_heights) < len(boxes):
+                    raise ValueError(
+                        "transform.face_height_px is shorter than the crop-box timeline."
+                    )
+                face_heights = np.asarray(
+                    tracked_face_heights[:len(boxes)], dtype=np.float32
+                )
+            else:
+                # Backward compatibility for transforms produced before face_height_px
+                # was added. The crop box normally equals face_height * crop_factor;
+                # this approximation can under-read when the crop is clamped at a frame edge.
+                crop_factor = float(transform.get("crop_factor", 0.0))
+                if not np.isfinite(crop_factor) or crop_factor <= 0.0:
+                    raise ValueError(
+                        "Face size gate requires transform.face_height_px or a finite "
+                        "positive transform crop_factor."
+                    )
+                face_heights = np.asarray(
+                    [float(box[3]) / crop_factor for box in boxes], dtype=np.float32
+                )
+            if not np.isfinite(face_heights).all() or (face_heights <= 0.0).any():
+                raise ValueError("Face size gate received invalid source-frame face heights.")
+
+            if face_size_gate == "skip_large_faces":
+                size_weights = (face_heights < upper).astype(np.float32)
+            else:
+                # Smoothstep has zero slope at both ends, avoiding a hard opacity pop.
+                t = np.clip((face_heights - lower) / (upper - lower), 0.0, 1.0)
+                size_weights = (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+            if weights is None:
+                weights = size_weights.tolist()
+            else:
+                if len(weights) < len(boxes):
+                    raise ValueError(
+                        "Existing transform weights are shorter than the crop-box timeline."
+                    )
+                weights = (
+                    np.asarray(weights[:len(boxes)], dtype=np.float32) * size_weights
+                ).tolist()
+
         B = min(len(boxes), base_images.shape[0], refined_crops.shape[0])
         if base_images.shape[0] != refined_crops.shape[0]:
             print(f"[H3FaceRefine] frame count mismatch: base={base_images.shape[0]} "
@@ -931,6 +1009,81 @@ class H3FaceStitch:
             mm_ = m * wv
 
             out[c0:c1] = ((1.0 - mm_) * base + mm_ * patch).to(out.device, dt)
+
+        # Report the actual per-frame composite weights after all gates have been
+        # applied. Frame numbers in the console are 1-based for easier timeline use.
+        tracked_face_heights = transform.get("face_height_px")
+        if tracked_face_heights is not None:
+            if len(tracked_face_heights) < B:
+                raise ValueError(
+                    "transform.face_height_px is shorter than the stitched frame timeline."
+                )
+            log_face_heights = [float(v) for v in tracked_face_heights[:B]]
+        else:
+            crop_factor = float(transform.get("crop_factor", 0.0))
+            if np.isfinite(crop_factor) and crop_factor > 0.0:
+                log_face_heights = [
+                    float(boxes[i][3]) / crop_factor for i in range(B)
+                ]
+            else:
+                log_face_heights = [float("nan")] * B
+
+        applied_frames = []
+        skipped_frames = []
+        for i in range(B):
+            frame_weight = float(blend)
+            if weights is not None:
+                frame_weight *= float(weights[i]) if i < len(weights) else 0.0
+            record = (i + 1, log_face_heights[i], frame_weight)
+            if np.isfinite(frame_weight) and frame_weight > 1e-6:
+                applied_frames.append(record)
+            else:
+                skipped_frames.append(record)
+
+        def _format_frame_group(group):
+            start, end = group[0][0], group[-1][0]
+            size_values = ", ".join(
+                f"{frame}:{height:.1f}px" if np.isfinite(height)
+                else f"{frame}:unknown"
+                for frame, height, _weight in group
+            )
+            return f"frames {start}-{end} | face heights [{size_values}]"
+
+        print(
+            f"[H3FaceRefine] stitch complete: {len(applied_frames)}/{B} frames "
+            f"received non-zero composite weight (blend={float(blend):.3f}, "
+            f"gate={face_size_gate})."
+        )
+        if applied_frames:
+            # Keep contiguous frame ranges together, while retaining exact per-frame
+            # face heights so threshold behaviour can be audited from the console.
+            groups = []
+            current = [applied_frames[0]]
+            for record in applied_frames[1:]:
+                if record[0] == current[-1][0] + 1:
+                    current.append(record)
+                else:
+                    groups.append(current)
+                    current = [record]
+            groups.append(current)
+            for group in groups:
+                print("[H3FaceRefine] stitch applied: " + _format_frame_group(group))
+        else:
+            print("[H3FaceRefine] stitch applied: none")
+
+        if skipped_frames:
+            groups = []
+            current = [skipped_frames[0]]
+            for record in skipped_frames[1:]:
+                if record[0] == current[-1][0] + 1:
+                    current.append(record)
+                else:
+                    groups.append(current)
+                    current = [record]
+            groups.append(current)
+            for group in groups:
+                print("[H3FaceRefine] stitch skipped (zero composite weight): "
+                      + _format_frame_group(group))
 
         return (out,)
 

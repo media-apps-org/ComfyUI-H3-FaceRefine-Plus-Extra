@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import importlib.util
+import math
 import sys
 from pathlib import Path
 
@@ -283,6 +284,91 @@ def build_continuum_canvas_guidance(base_class):
     return H3ContinuumFaceRefineGuided
 
 
+
+def _residual_stitch_weights(transform, boxes, frames: int, blend: float):
+    """Build effective per-frame opacity and source-frame face heights."""
+    policy = transform.get("stitch_policy", {})
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, Mapping):
+        raise TypeError("H3FaceStitch transform.stitch_policy must be a mapping")
+    mode = policy.get("face_size_gate", "disabled")
+    if mode not in {"disabled", "skip_large_faces", "fade_large_faces"}:
+        raise ValueError(f"Unsupported face_size_gate: {mode!r}")
+    raw_heights = transform.get("face_height_px")
+    if raw_heights is not None:
+        if not isinstance(raw_heights, (list, tuple)) or len(raw_heights) < frames:
+            raise ValueError("transform.face_height_px is shorter than the residual stitch timeline.")
+        heights = [float(value) for value in raw_heights[:frames]]
+    else:
+        crop_factor = float(transform.get("crop_factor", 0.0))
+        if mode != "disabled" and (not math.isfinite(crop_factor) or crop_factor <= 0.0):
+            raise ValueError("Face size gate requires transform.face_height_px or a finite positive transform crop_factor.")
+        heights = ([float(box[3]) / crop_factor for box in boxes]
+                   if math.isfinite(crop_factor) and crop_factor > 0.0 else [None] * frames)
+    if mode != "disabled":
+        if any(value is None or not math.isfinite(value) or value <= 0.0 for value in heights):
+            raise ValueError("Face size gate received invalid source-frame face heights.")
+        lower = float(policy.get("full_stitch_below_px", 60.0))
+        upper = float(policy.get("skip_stitch_above_px", 80.0))
+        if not math.isfinite(lower) or not math.isfinite(upper) or lower <= 0.0 or upper <= lower:
+            raise ValueError("Face size gate requires finite thresholds with 0 < full_stitch_below_px < skip_stitch_above_px.")
+        if mode == "skip_large_faces":
+            size_weights = [1.0 if value < upper else 0.0 for value in heights]
+        else:
+            size_weights = []
+            for value in heights:
+                t = min(1.0, max(0.0, (value - lower) / (upper - lower)))
+                size_weights.append(1.0 - t * t * (3.0 - 2.0 * t))
+    else:
+        size_weights = [1.0] * frames
+    effective = [max(0.0, float(blend)) * weight for weight in size_weights]
+    return effective, heights
+
+
+def _active_frame_runs(weights, max_frames: int):
+    """Yield contiguous non-zero-opacity ranges, bounded for VRAM."""
+    start = None
+    for index, weight in enumerate(weights):
+        active = float(weight) > 1e-6
+        if active and start is None:
+            start = index
+        elif not active and start is not None:
+            cursor = start
+            while cursor < index:
+                stop = min(cursor + int(max_frames), index)
+                yield cursor, stop
+                cursor = stop
+            start = None
+    if start is not None:
+        cursor = start
+        while cursor < len(weights):
+            stop = min(cursor + int(max_frames), len(weights))
+            yield cursor, stop
+            cursor = stop
+
+
+def _group_stitch_frames(records):
+    groups, current = [], []
+    for record in records:
+        if current and record[0] != current[-1][0] + 1:
+            groups.append(current)
+            current = []
+        current.append(record)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _format_stitch_frame_group(records):
+    first, last = records[0][0] + 1, records[-1][0] + 1
+    sizes = ", ".join(
+        f"{index + 1}:{height:.1f}px" if height is not None else f"{index + 1}:unknown"
+        for index, height in records
+    )
+    return f"frames {first}-{last} | face heights [{sizes}]"
+
+
 def build_residual_stitch(base_class):
     class H3FaceStitchResidual(base_class):
         @classmethod
@@ -338,6 +424,14 @@ def build_residual_stitch(base_class):
                 [bool(value) for value in detected], str(undetected_frames)
             )
             face_rects = transform.get("face_rect")
+            effective_weights, face_heights = _residual_stitch_weights(
+                transform, boxes, frames, float(blend)
+            )
+            if detection_weights is not None:
+                effective_weights = [
+                    weight * float(detection_weights[index])
+                    for index, weight in enumerate(effective_weights)
+                ]
 
             import comfy.model_management as mm
 
@@ -357,9 +451,8 @@ def build_residual_stitch(base_class):
                 "no magnification hard gate"
             )
 
-            for start in range(0, frames, chunk):
+            for start, stop in _active_frame_runs(effective_weights, chunk):
                 mm.throw_exception_if_processing_interrupted()
-                stop = min(start + chunk, frames)
                 n = stop - start
 
                 base = base_images[start:stop, ..., :3].to(device).movedim(-1, 1).float()
@@ -427,13 +520,9 @@ def build_residual_stitch(base_class):
                 if not feather_scales_with_crop and int(feather) > 0:
                     mask = _q1._gaussian_blur(mask, int(feather)).clamp(0, 1)
 
-                opacity = torch.full(
-                    (n, 1, 1, 1), float(blend), device=device, dtype=torch.float32
-                )
-                if detection_weights is not None:
-                    opacity *= torch.tensor(
-                        detection_weights[start:stop], device=device, dtype=torch.float32
-                    ).view(n, 1, 1, 1)
+                opacity = torch.tensor(
+                    effective_weights[start:stop], device=device, dtype=torch.float32
+                ).view(n, 1, 1, 1)
 
                 composed = (base + delta * mask * opacity).clamp(0, 1)
                 output[start:stop] = composed.movedim(1, -1).to(output.device, dtype)
@@ -485,6 +574,38 @@ def build_residual_stitch(base_class):
                     debug_output[start:stop] = torch.stack(debug_frames, dim=0).to(
                         debug_output.device, dtype
                     )
+
+            applied = [
+                (i, face_heights[i])
+                for i, weight in enumerate(effective_weights)
+                if weight > 1e-6
+            ]
+            skipped = [
+                (i, face_heights[i])
+                for i, weight in enumerate(effective_weights)
+                if weight <= 1e-6
+            ]
+            policy = transform.get("stitch_policy") or {}
+            print(
+                f"[H3FaceRefine] residual stitch complete: {len(applied)}/{frames} "
+                f"frames received non-zero composite weight (blend={float(blend):.3f}, "
+                f"gate={policy.get('face_size_gate', 'disabled')}).",
+                flush=True,
+            )
+            for group in _group_stitch_frames(applied):
+                print(
+                    "[H3FaceRefine] residual stitch applied: "
+                    + _format_stitch_frame_group(group),
+                    flush=True,
+                )
+            if not applied:
+                print("[H3FaceRefine] residual stitch applied: none", flush=True)
+            for group in _group_stitch_frames(skipped):
+                print(
+                    "[H3FaceRefine] residual stitch skipped (zero composite weight): "
+                    + _format_stitch_frame_group(group),
+                    flush=True,
+                )
 
             return (output, debug_output if debug_overlay else output)
 

@@ -168,6 +168,36 @@ def _install_stitch_policy(cls: type) -> None:
                 raise TypeError("FaceRefine passthrough base_images must be IMAGE [frames,H,W,C]")
             print("[H3FaceRefine] stitch: passthrough active; returning original frames unchanged")
             return (base_images,)
+
+        # These are UI-level stitch controls, not part of every stitcher's call
+        # signature. Move them into the shared transform contract before dispatch.
+        # ComfyUI may pass optional sockets as keyword arguments. The policy belongs
+        # to transform, not to the wrapped implementation's function signature.
+        gate = kwargs.pop("face_size_gate", "disabled")
+        lower = kwargs.pop("full_stitch_below_px", 60.0)
+        upper = kwargs.pop("skip_stitch_above_px", 80.0)
+
+        if not isinstance(transform, Mapping):
+            raise TypeError("H3FaceStitch transform must be a mapping")
+        transform_with_policy = dict(transform)
+        policy = dict(transform_with_policy.get("stitch_policy", {}))
+        if gate != "disabled":
+            policy.update({
+                "face_size_gate": gate,
+                "full_stitch_below_px": lower,
+                "skip_stitch_above_px": upper,
+            })
+        if policy:
+            transform_with_policy["stitch_policy"] = policy
+
+        # The transform is the third positional argument in the public node contract.
+        if "transform" in kwargs:
+            kwargs["transform"] = transform_with_policy
+        elif len(args) > 2:
+            args = (*args[:2], transform_with_policy, *args[3:])
+        else:
+            raise TypeError("H3FaceStitch requires its transform input")
+
         return original(self, *args, **kwargs)
 
     cls.run = run
