@@ -674,6 +674,9 @@ class H3FaceTrackCrop:
                 for i, b in enumerate(boxes)
             ],
             "crop_factor": float(crop_factor),
+            # Smoothed detected face height in original-frame pixels. Keep this separate
+            # from the crop box: the latter may be clamped at frame edges.
+            "face_height_px": [float(v) for v in sz],
         }
 
         # A magnification below 1.0 means the crop is DOWNSCALED into the canvas, i.e. we
@@ -847,12 +850,28 @@ class H3FaceStitch:
                     "Face size gate requires finite thresholds with "
                     "0 < full_stitch_below_px < skip_stitch_above_px."
                 )
-            crop_factor = float(transform.get("crop_factor", 0.0))
-            if not np.isfinite(crop_factor) or crop_factor <= 0.0:
-                raise ValueError("Face size gate requires a finite positive transform crop_factor.")
-            face_heights = np.asarray(
-                [float(box[3]) / crop_factor for box in boxes], dtype=np.float32
-            )
+            tracked_face_heights = transform.get("face_height_px")
+            if tracked_face_heights is not None:
+                if len(tracked_face_heights) < len(boxes):
+                    raise ValueError(
+                        "transform.face_height_px is shorter than the crop-box timeline."
+                    )
+                face_heights = np.asarray(
+                    tracked_face_heights[:len(boxes)], dtype=np.float32
+                )
+            else:
+                # Backward compatibility for transforms produced before face_height_px
+                # was added. The crop box normally equals face_height * crop_factor;
+                # this approximation can under-read when the crop is clamped at a frame edge.
+                crop_factor = float(transform.get("crop_factor", 0.0))
+                if not np.isfinite(crop_factor) or crop_factor <= 0.0:
+                    raise ValueError(
+                        "Face size gate requires transform.face_height_px or a finite "
+                        "positive transform crop_factor."
+                    )
+                face_heights = np.asarray(
+                    [float(box[3]) / crop_factor for box in boxes], dtype=np.float32
+                )
             if not np.isfinite(face_heights).all() or (face_heights <= 0.0).any():
                 raise ValueError("Face size gate received invalid source-frame face heights.")
 
