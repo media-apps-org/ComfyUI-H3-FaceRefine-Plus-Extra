@@ -779,15 +779,6 @@ class H3FaceStitch:
                 "blend": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05,
                     "tooltip": "Global opacity of the refined face. Below 1.0 mixes back toward "
                                "the original - useful to dial back over-sharpening."}),
-                "face_size_gate": (["disabled", "skip_large_faces", "fade_large_faces"],
-                    {"default": "disabled",
-                     "tooltip": "Optional source-face-height gate. disabled preserves legacy behaviour. "
-                                "skip_large_faces preserves original pixels at/above the upper threshold. "
-                                "fade_large_faces smoothly reduces stitching between lower and upper thresholds."}),
-                "full_stitch_below_px": ("FLOAT", {"default": 60.0, "min": 1.0, "max": 2000.0, "step": 1.0,
-                    "tooltip": "Source-frame face HEIGHT at or below which fade_large_faces uses full stitching weight."}),
-                "skip_stitch_above_px": ("FLOAT", {"default": 80.0, "min": 1.0, "max": 4000.0, "step": 1.0,
-                    "tooltip": "Source-frame face HEIGHT at or above which stitching is completely disabled."}),
                 "undetected_frames": (["fade_out", "skip", "composite_anyway"],
                     {"default": "fade_out",
                      "tooltip": "What to do on frames where no FACE was found (turned away / "
@@ -803,6 +794,15 @@ class H3FaceStitch:
             "optional": {
                 # OPTIONAL, not required - adding a required input breaks every existing
                 # workflow and API caller with "Required input is missing".
+                "face_size_gate": (["disabled", "skip_large_faces", "fade_large_faces"],
+                    {"default": "disabled",
+                     "tooltip": "Optional source-face-height gate. disabled preserves legacy behaviour. "
+                                "skip_large_faces preserves original pixels at/above the upper threshold. "
+                                "fade_large_faces smoothly reduces stitching between lower and upper thresholds."}),
+                "full_stitch_below_px": ("FLOAT", {"default": 60.0, "min": 1.0, "max": 2000.0, "step": 1.0,
+                    "tooltip": "Source-frame face HEIGHT at or below which fade_large_faces uses full stitching weight."}),
+                "skip_stitch_above_px": ("FLOAT", {"default": 80.0, "min": 1.0, "max": 4000.0, "step": 1.0,
+                    "tooltip": "Source-frame face HEIGHT at or above which stitching is completely disabled."}),
                 "feather_scales_with_crop": ("BOOLEAN", {"default": False,
                     "tooltip": "Old behaviour: treat feather as CANVAS pixels, so the blend "
                                "narrows as the crop shrinks. Leave off."}),
