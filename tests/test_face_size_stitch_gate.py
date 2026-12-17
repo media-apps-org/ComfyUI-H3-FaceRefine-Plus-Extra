@@ -161,3 +161,13 @@ def test_size_gate_rejects_misaligned_face_height_timeline():
             colour_match=0.0, blend=1.0, face_size_gate="fade_large_faces",
             full_stitch_below_px=3.0, skip_stitch_above_px=5.0,
         )
+
+
+def test_face_size_gate_widgets_are_optional_for_workflow_compatibility():
+    inputs = MODULE.H3FaceStitch.INPUT_TYPES()
+    assert "face_size_gate" not in inputs["required"]
+    assert "full_stitch_below_px" not in inputs["required"]
+    assert "skip_stitch_above_px" not in inputs["required"]
+    assert inputs["optional"]["face_size_gate"][1]["default"] == "disabled"
+    assert inputs["optional"]["full_stitch_below_px"][1]["default"] == 60.0
+    assert inputs["optional"]["skip_stitch_above_px"][1]["default"] == 80.0
