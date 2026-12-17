@@ -150,12 +150,16 @@ def test_legacy_transform_falls_back_to_crop_factor_for_face_height():
 )
 def test_size_gate_rejects_invalid_thresholds(lower, upper):
     base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": "fade_large_faces",
+        "full_stitch_below_px": lower,
+        "skip_stitch_above_px": upper,
+    }
     with pytest.raises(ValueError, match="0 < full_stitch_below_px"):
         MODULE.H3FaceStitch().run(
             base_images=base, refined_crops=refined, transform=transform,
             paste_region="full_crop", mask_dilation=0, feather=0,
-            colour_match=0.0, blend=1.0, face_size_gate="fade_large_faces",
-            full_stitch_below_px=lower, skip_stitch_above_px=upper,
+            colour_match=0.0, blend=1.0,
         )
 
 
