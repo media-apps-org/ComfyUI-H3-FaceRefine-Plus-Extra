@@ -42,7 +42,7 @@ def _inputs():
     base = torch.zeros((3, 16, 16, 3), dtype=torch.float32)
     refined = torch.ones_like(base)
     transform = {
-        "boxes": [(0.0, 0.0, 16.0, 8.0)] * 3,
+        "boxes": [(0.0, 0.0, 16.0, 16.0)] * 3,
         "canvas": (16, 16),
         "src_size": (16, 16),
         "crop_factor": 2.0,
