@@ -179,6 +179,35 @@ def test_size_gate_rejects_misaligned_face_height_timeline():
         )
 
 
+
+def test_stitch_completion_logs_applied_ranges_and_source_face_heights(capsys):
+    base, refined, transform = _inputs()
+    transform["stitch_policy"] = {
+        "face_size_gate": "skip_large_faces",
+        "skip_stitch_above_px": 5.0,
+    }
+
+    MODULE.H3FaceStitch().run(
+        base_images=base,
+        refined_crops=refined,
+        transform=transform,
+        paste_region="full_crop",
+        mask_dilation=0,
+        feather=0,
+        colour_match=0.0,
+        blend=1.0,
+        feather_scales_with_crop=True,
+    )
+
+    output = capsys.readouterr().out
+    assert "stitch complete: 2/3 frames" in output
+    assert "stitch applied: frames 1-2" in output
+    assert "1:2.0px" in output
+    assert "2:4.0px" in output
+    assert "stitch skipped (zero composite weight): frames 3-3" in output
+    assert "3:6.0px" in output
+
+
 def test_face_size_gate_widgets_are_optional_for_workflow_compatibility():
     inputs = MODULE.H3FaceStitch.INPUT_TYPES()
     assert "face_size_gate" not in inputs["required"]
