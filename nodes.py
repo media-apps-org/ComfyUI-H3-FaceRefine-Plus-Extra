@@ -826,8 +826,13 @@ class H3FaceStitch:
 
     def run(self, base_images, refined_crops, transform, paste_region, mask_dilation, feather,
             colour_match, blend, undetected_frames="fade_out", masks=None,
-            feather_scales_with_crop=False, face_size_gate="disabled",
-            full_stitch_below_px=60.0, skip_stitch_above_px=80.0):
+            feather_scales_with_crop=False):
+        # Stitch policy is carried in transform metadata so wrappers around alternate
+        # stitch implementations never receive implementation-specific keyword args.
+        stitch_policy = transform.get("stitch_policy", {})
+        face_size_gate = stitch_policy.get("face_size_gate", "disabled")
+        full_stitch_below_px = stitch_policy.get("full_stitch_below_px", 60.0)
+        skip_stitch_above_px = stitch_policy.get("skip_stitch_above_px", 80.0)
         boxes = transform["boxes"]
         if undetected_frames == "composite_anyway":
             weights = None
