@@ -1010,6 +1010,81 @@ class H3FaceStitch:
 
             out[c0:c1] = ((1.0 - mm_) * base + mm_ * patch).to(out.device, dt)
 
+        # Report the actual per-frame composite weights after all gates have been
+        # applied. Frame numbers in the console are 1-based for easier timeline use.
+        tracked_face_heights = transform.get("face_height_px")
+        if tracked_face_heights is not None:
+            if len(tracked_face_heights) < B:
+                raise ValueError(
+                    "transform.face_height_px is shorter than the stitched frame timeline."
+                )
+            log_face_heights = [float(v) for v in tracked_face_heights[:B]]
+        else:
+            crop_factor = float(transform.get("crop_factor", 0.0))
+            if np.isfinite(crop_factor) and crop_factor > 0.0:
+                log_face_heights = [
+                    float(boxes[i][3]) / crop_factor for i in range(B)
+                ]
+            else:
+                log_face_heights = [float("nan")] * B
+
+        applied_frames = []
+        skipped_frames = []
+        for i in range(B):
+            frame_weight = float(blend)
+            if weights is not None:
+                frame_weight *= float(weights[i]) if i < len(weights) else 0.0
+            record = (i + 1, log_face_heights[i], frame_weight)
+            if np.isfinite(frame_weight) and frame_weight > 1e-6:
+                applied_frames.append(record)
+            else:
+                skipped_frames.append(record)
+
+        def _format_frame_group(group):
+            start, end = group[0][0], group[-1][0]
+            size_values = ", ".join(
+                f"{frame}:{height:.1f}px" if np.isfinite(height)
+                else f"{frame}:unknown"
+                for frame, height, _weight in group
+            )
+            return f"frames {start}-{end} | face heights [{size_values}]"
+
+        print(
+            f"[H3FaceRefine] stitch complete: {len(applied_frames)}/{B} frames "
+            f"received non-zero composite weight (blend={float(blend):.3f}, "
+            f"gate={face_size_gate})."
+        )
+        if applied_frames:
+            # Keep contiguous frame ranges together, while retaining exact per-frame
+            # face heights so threshold behaviour can be audited from the console.
+            groups = []
+            current = [applied_frames[0]]
+            for record in applied_frames[1:]:
+                if record[0] == current[-1][0] + 1:
+                    current.append(record)
+                else:
+                    groups.append(current)
+                    current = [record]
+            groups.append(current)
+            for group in groups:
+                print("[H3FaceRefine] stitch applied: " + _format_frame_group(group))
+        else:
+            print("[H3FaceRefine] stitch applied: none")
+
+        if skipped_frames:
+            groups = []
+            current = [skipped_frames[0]]
+            for record in skipped_frames[1:]:
+                if record[0] == current[-1][0] + 1:
+                    current.append(record)
+                else:
+                    groups.append(current)
+                    current = [record]
+            groups.append(current)
+            for group in groups:
+                print("[H3FaceRefine] stitch skipped (zero composite weight): "
+                      + _format_frame_group(group))
+
         return (out,)
 
 # ----------------------------------------------------------------------------
