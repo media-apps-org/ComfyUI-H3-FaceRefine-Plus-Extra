@@ -575,9 +575,17 @@ def build_residual_stitch(base_class):
                         debug_output.device, dtype
                     )
 
-            applied = [(i, face_heights[i]) for i, weight in enumerate(effective_weights) if weight > 1e-6]
-            skipped = [(i, face_heights[i]) for i, weight in enumerate(effective_weights) if weight <= 1e-6]
-            policy = transform.get("stitch_policy", {})
+            applied = [
+                (i, face_heights[i])
+                for i, weight in enumerate(effective_weights)
+                if weight > 1e-6
+            ]
+            skipped = [
+                (i, face_heights[i])
+                for i, weight in enumerate(effective_weights)
+                if weight <= 1e-6
+            ]
+            policy = transform.get("stitch_policy") or {}
             print(
                 f"[H3FaceRefine] residual stitch complete: {len(applied)}/{frames} "
                 f"frames received non-zero composite weight (blend={float(blend):.3f}, "
@@ -585,11 +593,19 @@ def build_residual_stitch(base_class):
                 flush=True,
             )
             for group in _group_stitch_frames(applied):
-                print("[H3FaceRefine] residual stitch applied: " + _format_stitch_frame_group(group), flush=True)
+                print(
+                    "[H3FaceRefine] residual stitch applied: "
+                    + _format_stitch_frame_group(group),
+                    flush=True,
+                )
             if not applied:
                 print("[H3FaceRefine] residual stitch applied: none", flush=True)
             for group in _group_stitch_frames(skipped):
-                print("[H3FaceRefine] residual stitch skipped (zero composite weight): " + _format_stitch_frame_group(group), flush=True)
+                print(
+                    "[H3FaceRefine] residual stitch skipped (zero composite weight): "
+                    + _format_stitch_frame_group(group),
+                    flush=True,
+                )
 
             return (output, debug_output if debug_overlay else output)
 
